@@ -154,10 +154,14 @@ func TestReconcileCSRApproval(t *testing.T) {
 			approve: true,
 		},
 		{
-			name: "GKE TPM bootstrap requester cannot claim a registered node",
+			// TEMPORARY (EN-4367): GKE renews registered nodes' certificates through
+			// the bootstrap requester. Restore the denial ("cannot claim a
+			// registered node") when validateBootstrapRenewal is removed.
+			name: "GKE TPM bootstrap requester renews a registered node in its zone",
 			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
 				return kubeletCSR(nodeRequest(t, nodeName), "kubelet-bootstrap", nodePoolOrg, "system:authenticated")
 			},
+			approve: true,
 		},
 		{
 			name: "valid self renewal",

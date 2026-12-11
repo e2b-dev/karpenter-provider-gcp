@@ -166,11 +166,11 @@ func validateBootstrap(subject kubeletClientSubject, nodeClaims []karpv1.NodeCla
 		if !isManagedNodeClaim(nc) || instance != subject.nodeName {
 			continue
 		}
+		if nc.Status.NodeName != "" || nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() {
+			return validateBootstrapRenewal(nc, zone, subject)
+		}
 		if !nc.DeletionTimestamp.IsZero() || !nc.StatusConditions().Get(karpv1.ConditionTypeLaunched).IsTrue() {
 			return fmt.Errorf("NodeClaim %q is deleting or has not launched", nc.Name)
-		}
-		if nc.Status.NodeName != "" || nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() {
-			return fmt.Errorf("NodeClaim %q for node %q is already registered", nc.Name, subject.nodeName)
 		}
 		if subject.instanceOrg != "" && instanceOrgZone(subject.instanceOrg) != zone {
 			return fmt.Errorf("subject organization %q is not in NodeClaim %q zone %q", subject.instanceOrg, nc.Name, zone)
@@ -178,6 +178,31 @@ func validateBootstrap(subject kubeletClientSubject, nodeClaims []karpv1.NodeCla
 		return nil
 	}
 	return fmt.Errorf("no NodeClaim was launched for node %q", subject.nodeName)
+}
+
+// validateBootstrapRenewal approves a kubelet client certificate renewal that a
+// registered node sends with the shared bootstrap credential instead of its own
+// node identity. GKE's credential plugin renews this way, so the strict
+// "bootstrap only before registration" rule denies every renewal and the nodes
+// eventually lose their kubelet identity.
+//
+// TEMPORARY (EN-4367): remove once upstream approves these renewals itself.
+// Residual risk: a holder of the shared bootstrap credential can obtain a
+// certificate for an existing Karpenter node in the right zone. The CN must name
+// a registered, provider-owned NodeClaim whose node and GCE instance names match,
+// and the CSR must carry a GKE instance organization in that NodeClaim's zone.
+// Deleting claims stay eligible so a long drain keeps its kubelet identity.
+func validateBootstrapRenewal(nc *karpv1.NodeClaim, zone string, subject kubeletClientSubject) error {
+	if nc.Status.NodeName != subject.nodeName || !nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() {
+		return fmt.Errorf("NodeClaim %q is not registered as node %q", nc.Name, subject.nodeName)
+	}
+	if subject.instanceOrg == "" {
+		return fmt.Errorf("bootstrap renewal for node %q has no GKE instance organization", subject.nodeName)
+	}
+	if instanceOrgZone(subject.instanceOrg) != zone {
+		return fmt.Errorf("subject organization %q is not in NodeClaim %q zone %q", subject.instanceOrg, nc.Name, zone)
+	}
+	return nil
 }
 
 func isManagedNodeClaim(nc *karpv1.NodeClaim) bool {

@@ -169,9 +169,41 @@ func TestValidateKubeletClientCSR(t *testing.T) {
 			},
 		},
 		{
-			name: "bootstrap for an already registered NodeClaim",
+			// GKE's credential plugin renews a registered node's certificate with
+			// the shared bootstrap credential (EN-4367).
+			name: "bootstrap renewal for a registered NodeClaim",
 			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
 				return bootstrapCSR(nodeRequest(t, "karpenter-default-xyz"))
+			},
+			approve: true,
+		},
+		{
+			name: "bootstrap renewal through the TPM bootstrap requester",
+			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
+				return kubeletCSR(nodeRequest(t, "karpenter-default-xyz"), "kubelet-bootstrap", nodePoolOrg, "system:authenticated")
+			},
+			approve: true,
+		},
+		{
+			name: "bootstrap renewal without a GKE instance organization",
+			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
+				return bootstrapCSR(requestPEM(t, &x509.CertificateRequest{
+					Subject: pkix.Name{CommonName: "system:node:karpenter-default-xyz", Organization: []string{"system:nodes", nodePoolOrg}},
+				}))
+			},
+		},
+		{
+			name: "bootstrap renewal with an instance organization in another zone",
+			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
+				return bootstrapCSR(requestPEM(t, &x509.CertificateRequest{
+					Subject: pkix.Name{CommonName: "system:node:karpenter-default-xyz", Organization: []string{"system:nodes", nodePoolOrg, "gke:instance:123456789:us-east1-b:987654321"}},
+				}))
+			},
+		},
+		{
+			name: "bootstrap renewal from a requester outside the requested node pool group",
+			csr: func(t *testing.T) *certv1.CertificateSigningRequest {
+				return kubeletCSR(nodeRequest(t, "karpenter-default-xyz"), bootstrapUser, "system:authenticated")
 			},
 		},
 		{
@@ -352,4 +384,21 @@ func TestParseProviderID(t *testing.T) {
 func TestInstanceOrgZone(t *testing.T) {
 	require.Equal(t, "us-central1-a", instanceOrgZone(instanceOrg))
 	require.Empty(t, instanceOrgZone("gke:instance:us-central1-a"))
+}
+
+func TestValidateBootstrapRenewalWhileDraining(t *testing.T) {
+	nc := registeredNodeClaim("default-xyz", "karpenter-default-xyz")
+	now := metav1.Now()
+	nc.DeletionTimestamp = &now
+
+	err := validateKubeletClientCSR(bootstrapCSR(nodeRequest(t, "karpenter-default-xyz")), []karpv1.NodeClaim{nc})
+	require.NoError(t, err)
+}
+
+func TestValidateBootstrapRenewalForUnmanagedNodeClaim(t *testing.T) {
+	nc := registeredNodeClaim("default-xyz", "karpenter-default-xyz")
+	nc.Spec.NodeClassRef.Kind = "EC2NodeClass"
+
+	err := validateKubeletClientCSR(bootstrapCSR(nodeRequest(t, "karpenter-default-xyz")), []karpv1.NodeClaim{nc})
+	require.Error(t, err)
 }
