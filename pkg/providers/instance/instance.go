@@ -1282,6 +1282,9 @@ func (p *DefaultProvider) setupInstanceMetadata(ctx context.Context, sourceMetad
 	patchHugepagesKubeEnv(target, nodeClass)
 	patchSwapKubeEnv(target, nodeClass, swapGiB)
 	patchGPUSharingKubeEnv(target, nodeClass, isGPUInstance)
+	if err := patchSysctlInstallableArg(target, nodeClass); err != nil {
+		return nil, err
+	}
 	target.UpdateKubeletConfig(func(config *kubeletconfig.KubeletConfiguration) {
 		applyInstanceTypeKubeReserved(config, instanceType)
 		applyShutdownKubeletDefaults(config, provisioningModel)

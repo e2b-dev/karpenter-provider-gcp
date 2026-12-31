@@ -18,6 +18,7 @@ package instance
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -258,6 +259,114 @@ func buildSwapInstanceFromSource(t *testing.T, nodeClass *v1alpha1.GCENodeClass,
 		kubeEnv:       kubeEnvFrom(t, instance),
 		kubeletConfig: metadataValue(instance.Metadata, metadata.KubeletConfigKey),
 		disks:         instance.Disks,
+	}
+}
+
+// sourcePoolInstallables has the layout of the RENDERED_INSTALLABLES kube-env
+// entry in a GKE 1.37 n2-standard-2 node pool template: a single-quoted YAML
+// scalar holding JSON, folded onto indented lines, with the machine-sized
+// arguments on a continuation line.
+const sourcePoolInstallables = `RENDERED_INSTALLABLES: '{"advanceddatapath":{"cilium-cni":{"kind":"container","run":{"ctrArgs":["--net-host"],"containerArgs":["bash","-uexc","[[
+  -f /host/opt/cni/bin/cilium-cni ]] \u0026\u0026 exit 0\n\n/install-plugin.sh\n"]}}},"gke-node-internal-config":{"gke-node-internal-config":{"kind":"container","version":"v1.37.3-gke.0","run":{"ctrArgs":["--mount=type=bind,src=/,dst=/host,options=rbind","--env=EXTRA_POD_SYSCTL={\"net.ipv6.conf.all.disable_ipv6\":\"1\"}","--env=MACHINE_TYPE=n2-standard-2","--env=MEMORY_RESERVED_MB=1819","--env=NODE_CONFIG_ENABLE_PTP_KVM_TIME_SYNC=false","--privileged","--net-host"]}}}}'
+`
+
+// nodeInternalConfigArgs reads the rendered entry the way the node does, as a
+// YAML scalar holding JSON, and returns the gke-node-internal-config arguments.
+func nodeInternalConfigArgs(t *testing.T, env string) []string {
+	t.Helper()
+	_, entry, ok := strings.Cut("\n"+env, "\nRENDERED_INSTALLABLES: ")
+	require.True(t, ok)
+	lines := strings.Split(entry, "\n")
+	end := 1
+	for end < len(lines) && strings.HasPrefix(lines[end], " ") {
+		end++
+	}
+	var kubeEnv map[string]string
+	require.NoError(t, yaml.Unmarshal([]byte("RENDERED_INSTALLABLES: "+strings.Join(lines[:end], "\n")), &kubeEnv))
+	var installables map[string]map[string]struct {
+		Run struct {
+			CtrArgs []string `json:"ctrArgs"`
+		} `json:"run"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(kubeEnv["RENDERED_INSTALLABLES"]), &installables))
+	return installables["gke-node-internal-config"]["gke-node-internal-config"].Run.CtrArgs
+}
+
+func sysctlNodeClass(sysctls map[string]v1alpha1.SysctlValue) *v1alpha1.GCENodeClass {
+	return &v1alpha1.GCENodeClass{Spec: v1alpha1.GCENodeClassSpec{LinuxNodeConfig: &v1alpha1.LinuxNodeConfig{Sysctls: sysctls}}}
+}
+
+func TestBuildInstance_KeepsInheritedSysctlsWhenUnset(t *testing.T) {
+	inherited := strings.Replace(sourcePoolInstallables, `"--privileged",`, `"--env=NODE_CONFIG_SYSCTL={}","--privileged",`, 1)
+	env := buildSwapInstanceKubeEnv(t, sysctlNodeClass(nil), inherited)
+	require.Contains(t, env+"\n", inherited)
+}
+
+func TestBuildInstance_SetsInstallableSysctls(t *testing.T) {
+	inheritedArg := `"--env=NODE_CONFIG_SYSCTL={\"net.ipv4.tcp_rmem\":\"4096
+  87380 6291456\",\"vm.max_map_count\":262144,\"vm.swappiness\":\"10\"}",`
+	lookalike := `"--env=NESTED={\"args\":[\"--env=NODE_CONFIG_SYSCTL={}\"]}",`
+	sysctls := map[string]v1alpha1.SysctlValue{"net.core.somaxconn": "2048", "kernel.core_pattern": "|/bin/it's", "vm.swappiness": "1"}
+	for name, tc := range map[string]struct {
+		installables string
+		wantSysctls  map[string]any
+	}{
+		"source pool renders no NODE_CONFIG_SYSCTL": {
+			installables: sourcePoolInstallables,
+			wantSysctls:  map[string]any{"net.core.somaxconn": "2048", "kernel.core_pattern": "|/bin/it's", "vm.swappiness": "1"},
+		},
+		"source pool renders NODE_CONFIG_SYSCTL": {
+			installables: strings.Replace(sourcePoolInstallables, `"--privileged",`, lookalike+inheritedArg+`"--privileged",`, 1),
+			wantSysctls:  map[string]any{"net.core.somaxconn": "2048", "kernel.core_pattern": "|/bin/it's", "vm.swappiness": "1", "net.ipv4.tcp_rmem": "4096 87380 6291456", "vm.max_map_count": float64(262144)},
+		},
+		"source pool renders NODE_CONFIG_SYSCTL as the first argument": {
+			installables: strings.Replace(sourcePoolInstallables, `"ctrArgs":["--mount`, `"ctrArgs":["--env=NODE_CONFIG_SYSCTL={}","--mount`, 1),
+			wantSysctls:  map[string]any{"net.core.somaxconn": "2048", "kernel.core_pattern": "|/bin/it's", "vm.swappiness": "1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := buildSwapInstanceKubeEnv(t, sysctlNodeClass(sysctls), tc.installables)
+
+			args := nodeInternalConfigArgs(t, env)
+			require.Contains(t, args, "--env=MACHINE_TYPE=n2-standard-2")
+			require.Contains(t, args, "--env=MEMORY_RESERVED_MB=1819")
+			var sysctlArgs []string
+			for _, arg := range args {
+				if value, ok := strings.CutPrefix(arg, "--env=NODE_CONFIG_SYSCTL="); ok {
+					sysctlArgs = append(sysctlArgs, value)
+				}
+			}
+			require.Len(t, sysctlArgs, 1)
+			var got map[string]any
+			require.NoError(t, json.Unmarshal([]byte(sysctlArgs[0]), &got))
+			require.Equal(t, tc.wantSysctls, got)
+		})
+	}
+}
+
+func TestPatchSysctlInstallableArgRejectsUnusableInstallables(t *testing.T) {
+	installables := strings.TrimPrefix(strings.TrimSuffix(sourcePoolInstallables, "\n"), "RENDERED_INSTALLABLES: ")
+	for name, tc := range map[string]struct {
+		installables string
+		wantErr      string
+	}{
+		"no NODE_CONFIG_SYSCTL or MACHINE_TYPE": {
+			installables: strings.Replace(installables, `"--env=MACHINE_TYPE=n2-standard-2",`, "", 1),
+			wantErr:      "sysctls need the NODE_CONFIG_SYSCTL or MACHINE_TYPE argument",
+		},
+		"NODE_CONFIG_SYSCTL that is not a JSON object": {
+			installables: strings.Replace(installables, `"--privileged",`, `"--env=NODE_CONFIG_SYSCTL=[]","--privileged",`, 1),
+			wantErr:      "parsing NODE_CONFIG_SYSCTL",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := metadata.NewInstanceMetadata()
+			target.SetKubeEnvEntry("RENDERED_INSTALLABLES", tc.installables)
+
+			err := patchSysctlInstallableArg(target, sysctlNodeClass(map[string]v1alpha1.SysctlValue{"vm.swappiness": "10"}))
+
+			require.ErrorContains(t, err, tc.wantErr)
+		})
 	}
 }
 
